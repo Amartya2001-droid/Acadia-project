@@ -1,0 +1,1 @@
+{"name":"acadia-security-emulator-tests","private":true,"scripts":{"test":"firebase emulators:exec --project demo-acadia-security --only firestore 'node --test tests/firestore.test.cjs'"},"devDependencies":{"@firebase/rules-unit-testing":"4.0.1","firebase":"11.10.0","firebase-tools":"14.8.0"}}
