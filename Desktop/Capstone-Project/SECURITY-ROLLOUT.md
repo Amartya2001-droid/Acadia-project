@@ -1,0 +1,9 @@
+# Security changes (staging only)
+
+Do not deploy this change to an operational campus safety system without testing the full alert and escort workflow in a synthetic staging environment. There is no verified production deployment or incident-response guarantee.
+
+- Legacy dashboard REST endpoints require a Firebase ID token from a configured `FIREBASE_PROJECT_ID`, verified email, server-issued staff role claim, and a revocation check. Set the project explicitly and configure application-default credentials. Staff and admin claims must be assigned only via the trusted Admin SDK after verifying the staff member. Existing Firestore profile role values alone do not convey authority.
+- Both dashboard frontends reject self-registration and require a verified staff custom claim. Firestore rules in this directory deny unmatched paths; the trusted Admin SDK bridge is outside rules enforcement. Test rules in an emulator, and validate the project/claim migration before deployment.
+- Campus mobile backend requires a unique, random JWT_SECRET with at least 32 characters. Rotate any previously configured or exposed secret; existing sessions will be invalidated. Email suffix does not prove ownership; public enrollment is disabled. Existing users must have a trusted verified-email migration (never a bulk status flip). Build and test the actual verification/enrollment flow before reopening signup. Rate limits at the authentication gateway remain required.
+- Legacy demo seeding and mock officer assignment now return 410 without performing writes. No simulated officer assignment should be mistaken for a real dispatch.
+- Set exact CORS origins on each backend. Verify current routes and admin workflows using synthetic data before launch; review audit/log access, user data retention, and emergency fallback procedures.

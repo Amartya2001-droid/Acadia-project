@@ -1,0 +1,39 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function staff() {
+      return request.auth != null && request.auth.token.email_verified == true
+          && request.auth.token.role in ['officer', 'supervisor', 'admin'];
+    }
+    function admin() { return staff() && request.auth.token.role == 'admin'; }
+    match /staff/{id} {
+      allow read: if staff();
+      allow create, update, delete: if admin();
+    }
+    match /users/{id} {
+      allow read: if staff();
+      allow create, update, delete: if admin();
+    }
+    match /alerts/{id} {
+      allow read: if staff();
+      allow update: if staff() && request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['status', 'assignedTo', 'assignedToName', 'updatedAt', 'updatedBy']);
+    }
+    match /escorts/{id} {
+      allow read: if staff();
+      allow update: if staff() && request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['status', 'assignedTo', 'assignedToName', 'updatedAt', 'walkStartedAt', 'completedAt']);
+    }
+    match /incidents/{id} {
+      allow read: if staff();
+      allow create: if staff() && request.resource.data.createdBy == request.auth.uid;
+      allow update: if staff() && request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['status', 'priority', 'updatedAt', 'updatedBy']);
+    }
+    match /broadcasts/{id} {
+      allow read: if staff();
+      allow create: if admin();
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
