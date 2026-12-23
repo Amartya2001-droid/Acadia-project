@@ -2,10 +2,9 @@ import { createContext, useContext, useEffect, useState } from 'react';
 import { 
   onAuthStateChanged, 
   signInWithEmailAndPassword, 
-  signOut,
-  createUserWithEmailAndPassword 
+  signOut 
 } from 'firebase/auth';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { doc, getDoc } from 'firebase/firestore';
 import { auth, db } from './firebase';
 
 const AuthContext = createContext(null);
@@ -25,71 +24,44 @@ export const AuthProvider = ({ children }) => {
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      if (firebaseUser) {
-        setUser(firebaseUser);
-        // Fetch user data from Firestore
-        try {
-          const userDoc = await getDoc(doc(db, 'staff', firebaseUser.uid));
-          if (userDoc.exists()) {
-            setUserData(userDoc.data());
-          } else {
-            // Create default user data if not exists
-            const defaultUserData = {
-              email: firebaseUser.email,
-              name: firebaseUser.displayName || 'Security Officer',
-              role: 'officer',
-              status: 'active',
-              createdAt: new Date().toISOString()
-            };
-            await setDoc(doc(db, 'staff', firebaseUser.uid), defaultUserData);
-            setUserData(defaultUserData);
-          }
-        } catch (error) {
-          console.error('Error fetching user data:', error);
-          setUserData({
-            email: firebaseUser.email,
-            name: firebaseUser.displayName || 'Security Officer',
-            role: 'officer',
-            status: 'active'
-          });
+      try {
+        if (!firebaseUser) { setUser(null); setUserData(null); return; }
+        const token = await firebaseUser.getIdTokenResult(true);
+        const role = token.claims.role;
+        if (token.claims.email_verified !== true || !['officer', 'supervisor', 'admin'].includes(role)) {
+          await signOut(auth);
+          setUser(null); setUserData(null); return;
         }
-      } else {
-        setUser(null);
-        setUserData(null);
+        const profile = await getDoc(doc(db, 'staff', firebaseUser.uid));
+        setUserData({...profile.data(), email: firebaseUser.email, role});
+        setUser(firebaseUser);
+      } catch {
+        setUser(null); setUserData(null);
+      } finally {
+        setLoading(false);
       }
-      setLoading(false);
     });
-
     return () => unsubscribe();
   }, []);
 
   const login = async (email, password) => {
     try {
       const result = await signInWithEmailAndPassword(auth, email, password);
+      const token = await result.user.getIdTokenResult(true);
+      if (token.claims.email_verified !== true || !['officer', 'supervisor', 'admin'].includes(token.claims.role)) {
+        await signOut(auth);
+        return { success: false, error: 'An approved staff account is required.' };
+      }
       return { success: true, user: result.user };
-    } catch (error) {
-      console.error('Login error:', error);
-      return { success: false, error: error.message };
+    } catch {
+      return { success: false, error: 'Sign-in failed.' };
     }
   };
 
-  const register = async (email, password, name, role = 'officer') => {
-    try {
-      const result = await createUserWithEmailAndPassword(auth, email, password);
-      // Create user document in Firestore
-      await setDoc(doc(db, 'staff', result.user.uid), {
-        email,
-        name,
-        role,
-        status: 'active',
-        createdAt: new Date().toISOString()
-      });
-      return { success: true, user: result.user };
-    } catch (error) {
-      console.error('Registration error:', error);
-      return { success: false, error: error.message };
-    }
-  };
+  const register = async () => ({
+    success: false,
+    error: 'Staff accounts must be provisioned by an administrator.'
+  });
 
   const logout = async () => {
     try {

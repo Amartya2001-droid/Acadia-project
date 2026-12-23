@@ -1,4 +1,8 @@
-from fastapi import FastAPI, APIRouter, HTTPException
+from fastapi import FastAPI, APIRouter, HTTPException, Depends
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from starlette.concurrency import run_in_threadpool
+import firebase_admin
+from firebase_admin import auth
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -142,6 +146,37 @@ class Broadcast(BaseModel):
     recipientCount: str = "0"
     createdAt: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
+security = HTTPBearer(auto_error=False)
+
+async def require_staff(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)):
+    if credentials is None:
+        raise HTTPException(401, "Authentication required")
+    project = os.environ.get("FIREBASE_PROJECT_ID")
+    if not project:
+        raise HTTPException(503, "Authentication not configured")
+    try:
+        try:
+            firebase_app = firebase_admin.get_app()
+        except ValueError:
+            firebase_app = firebase_admin.initialize_app(options={"projectId": project})
+        if firebase_app.project_id != project:
+            raise HTTPException(503, "Authentication not configured")
+        claims = await run_in_threadpool(
+            auth.verify_id_token, credentials.credentials, app=firebase_app, check_revoked=True
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(401, "Invalid or expired credentials")
+    if claims.get("email_verified") is not True or claims.get("role") not in ("officer", "supervisor", "admin"):
+        raise HTTPException(403, "Approved staff access required")
+    return claims
+
+async def require_admin(claims: dict = Depends(require_staff)):
+    if claims.get("role") != "admin":
+        raise HTTPException(403, "Administrator access required")
+    return claims
+
 # Routes
 @api_router.get("/")
 async def root():
@@ -152,7 +187,7 @@ async def health_check():
     return {"status": "healthy", "timestamp": datetime.now(timezone.utc).isoformat()}
 
 # Status routes
-@api_router.post("/status", response_model=StatusCheck)
+@api_router.post("/status", response_model=StatusCheck, dependencies=[Depends(require_staff)])
 async def create_status_check(input: StatusCheckCreate):
     status_dict = input.model_dump()
     status_obj = StatusCheck(**status_dict)
@@ -161,7 +196,7 @@ async def create_status_check(input: StatusCheckCreate):
     await db.status_checks.insert_one(doc)
     return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
+@api_router.get("/status", response_model=List[StatusCheck], dependencies=[Depends(require_staff)])
 async def get_status_checks():
     status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
     for check in status_checks:
@@ -170,18 +205,18 @@ async def get_status_checks():
     return status_checks
 
 # Alert routes
-@api_router.get("/alerts", response_model=List[Alert])
+@api_router.get("/alerts", response_model=List[Alert], dependencies=[Depends(require_staff)])
 async def get_alerts():
     alerts = await db.alerts.find({}, {"_id": 0}).to_list(1000)
     return alerts
 
-@api_router.post("/alerts", response_model=Alert)
+@api_router.post("/alerts", response_model=Alert, dependencies=[Depends(require_staff)])
 async def create_alert(input: AlertCreate):
     alert = Alert(**input.model_dump())
     await db.alerts.insert_one(alert.model_dump())
     return alert
 
-@api_router.put("/alerts/{alert_id}")
+@api_router.put("/alerts/{alert_id}", dependencies=[Depends(require_staff)])
 async def update_alert(alert_id: str, status: str):
     result = await db.alerts.update_one(
         {"id": alert_id},
@@ -192,30 +227,30 @@ async def update_alert(alert_id: str, status: str):
     return {"message": "Alert updated"}
 
 # Incident routes
-@api_router.get("/incidents", response_model=List[Incident])
+@api_router.get("/incidents", response_model=List[Incident], dependencies=[Depends(require_staff)])
 async def get_incidents():
     incidents = await db.incidents.find({}, {"_id": 0}).to_list(1000)
     return incidents
 
-@api_router.post("/incidents", response_model=Incident)
+@api_router.post("/incidents", response_model=Incident, dependencies=[Depends(require_staff)])
 async def create_incident(input: IncidentCreate):
     incident = Incident(**input.model_dump())
     await db.incidents.insert_one(incident.model_dump())
     return incident
 
 # Escort routes
-@api_router.get("/escorts", response_model=List[Escort])
+@api_router.get("/escorts", response_model=List[Escort], dependencies=[Depends(require_staff)])
 async def get_escorts():
     escorts = await db.escorts.find({}, {"_id": 0}).to_list(1000)
     return escorts
 
-@api_router.post("/escorts", response_model=Escort)
+@api_router.post("/escorts", response_model=Escort, dependencies=[Depends(require_staff)])
 async def create_escort(input: EscortCreate):
     escort = Escort(**input.model_dump())
     await db.escorts.insert_one(escort.model_dump())
     return escort
 
-@api_router.put("/escorts/{escort_id}")
+@api_router.put("/escorts/{escort_id}", dependencies=[Depends(require_staff)])
 async def update_escort(escort_id: str, status: str):
     result = await db.escorts.update_one(
         {"id": escort_id},
@@ -226,207 +261,33 @@ async def update_escort(escort_id: str, status: str):
     return {"message": "Escort updated"}
 
 # User routes
-@api_router.get("/users", response_model=List[User])
+@api_router.get("/users", response_model=List[User], dependencies=[Depends(require_admin)])
 async def get_users():
     users = await db.users.find({}, {"_id": 0}).to_list(1000)
     return users
 
 # Staff routes
-@api_router.get("/staff", response_model=List[Staff])
+@api_router.get("/staff", response_model=List[Staff], dependencies=[Depends(require_admin)])
 async def get_staff():
     staff = await db.staff.find({}, {"_id": 0}).to_list(1000)
     return staff
 
 # Broadcast routes
-@api_router.get("/broadcasts", response_model=List[Broadcast])
+@api_router.get("/broadcasts", response_model=List[Broadcast], dependencies=[Depends(require_admin)])
 async def get_broadcasts():
     broadcasts = await db.broadcasts.find({}, {"_id": 0}).to_list(1000)
     return broadcasts
 
-@api_router.post("/broadcasts", response_model=Broadcast)
+@api_router.post("/broadcasts", response_model=Broadcast, dependencies=[Depends(require_admin)])
 async def create_broadcast(input: dict):
     broadcast = Broadcast(**input)
     await db.broadcasts.insert_one(broadcast.model_dump())
     return broadcast
 
 # Seed demo data endpoint
-@api_router.post("/seed-demo-data")
+@api_router.post("/seed-demo-data", dependencies=[Depends(require_admin)])
 async def seed_demo_data():
-    """Seed demo data for testing purposes"""
-    
-    # Clear existing data
-    await db.alerts.delete_many({})
-    await db.incidents.delete_many({})
-    await db.escorts.delete_many({})
-    await db.users.delete_many({})
-    await db.broadcasts.delete_many({})
-    
-    # Demo Alerts
-    demo_alerts = [
-        {
-            "id": str(uuid.uuid4()),
-            "studentName": "Sarah Johnson",
-            "studentEmail": "sarah.johnson@acadiau.ca",
-            "studentPhone": "+1 (902) 555-0123",
-            "location": "Main Library, 2nd Floor",
-            "latitude": 45.0870,
-            "longitude": -64.3660,
-            "status": "new",
-            "createdAt": datetime.now(timezone.utc).isoformat()
-        },
-        {
-            "id": str(uuid.uuid4()),
-            "studentName": "Michael Chen",
-            "studentEmail": "michael.chen@acadiau.ca",
-            "studentPhone": "+1 (902) 555-0456",
-            "location": "Parking Lot B",
-            "latitude": 45.0855,
-            "longitude": -64.3675,
-            "status": "in_progress",
-            "assignedToName": "Officer Williams",
-            "createdAt": datetime.now(timezone.utc).isoformat()
-        }
-    ]
-    
-    # Demo Incidents
-    demo_incidents = [
-        {
-            "id": str(uuid.uuid4()),
-            "type": "suspicious_activity",
-            "location": "Student Center",
-            "description": "Unknown individual asking students for personal information",
-            "reporterName": "Anonymous",
-            "anonymous": True,
-            "status": "new",
-            "priority": "high",
-            "createdAt": datetime.now(timezone.utc).isoformat()
-        },
-        {
-            "id": str(uuid.uuid4()),
-            "type": "theft",
-            "location": "Bicycle Rack - BAC",
-            "description": "Bicycle reported stolen from rack outside athletics center",
-            "reporterName": "John Smith",
-            "anonymous": False,
-            "status": "under_review",
-            "priority": "medium",
-            "createdAt": datetime.now(timezone.utc).isoformat()
-        },
-        {
-            "id": str(uuid.uuid4()),
-            "type": "vandalism",
-            "location": "Residence Hall C",
-            "description": "Graffiti found on building exterior",
-            "reporterName": "Residence Advisor",
-            "anonymous": False,
-            "status": "resolved",
-            "priority": "low",
-            "createdAt": datetime.now(timezone.utc).isoformat()
-        }
-    ]
-    
-    # Demo Escorts
-    demo_escorts = [
-        {
-            "id": str(uuid.uuid4()),
-            "studentName": "Emily Davis",
-            "studentPhone": "+1 (902) 555-0789",
-            "pickup": "Library",
-            "destination": "Residence Hall A",
-            "notes": "Has heavy backpack, may need extra time",
-            "status": "pending",
-            "createdAt": datetime.now(timezone.utc).isoformat()
-        },
-        {
-            "id": str(uuid.uuid4()),
-            "studentName": "James Wilson",
-            "studentPhone": "+1 (902) 555-0321",
-            "pickup": "Science Building",
-            "destination": "Off-campus (Main Street)",
-            "status": "in_progress",
-            "assignedToName": "Officer Brown",
-            "createdAt": datetime.now(timezone.utc).isoformat()
-        },
-        {
-            "id": str(uuid.uuid4()),
-            "studentName": "Lisa Anderson",
-            "studentPhone": "+1 (902) 555-0654",
-            "pickup": "Athletics Center",
-            "destination": "Residence Hall B",
-            "status": "completed",
-            "assignedToName": "Officer Davis",
-            "createdAt": datetime.now(timezone.utc).isoformat()
-        }
-    ]
-    
-    # Demo Users
-    demo_users = [
-        {
-            "id": str(uuid.uuid4()),
-            "name": "Sarah Johnson",
-            "email": "sarah.johnson@acadiau.ca",
-            "phone": "+1 (902) 555-0123",
-            "verified": True,
-            "status": "active",
-            "createdAt": datetime.now(timezone.utc).isoformat()
-        },
-        {
-            "id": str(uuid.uuid4()),
-            "name": "Michael Chen",
-            "email": "michael.chen@acadiau.ca",
-            "phone": "+1 (902) 555-0456",
-            "verified": True,
-            "status": "active",
-            "createdAt": datetime.now(timezone.utc).isoformat()
-        },
-        {
-            "id": str(uuid.uuid4()),
-            "name": "Emily Davis",
-            "email": "emily.davis@acadiau.ca",
-            "phone": "+1 (902) 555-0789",
-            "verified": False,
-            "status": "active",
-            "createdAt": datetime.now(timezone.utc).isoformat()
-        }
-    ]
-    
-    # Demo Broadcasts
-    demo_broadcasts = [
-        {
-            "id": str(uuid.uuid4()),
-            "type": "advisory",
-            "title": "Weather Advisory",
-            "message": "Heavy snow expected this evening. Please use caution when traveling on campus.",
-            "targetAudience": "all",
-            "status": "sent",
-            "sentByName": "Security Operations",
-            "recipientCount": "2,456",
-            "createdAt": datetime.now(timezone.utc).isoformat()
-        }
-    ]
-    
-    # Insert demo data
-    if demo_alerts:
-        await db.alerts.insert_many(demo_alerts)
-    if demo_incidents:
-        await db.incidents.insert_many(demo_incidents)
-    if demo_escorts:
-        await db.escorts.insert_many(demo_escorts)
-    if demo_users:
-        await db.users.insert_many(demo_users)
-    if demo_broadcasts:
-        await db.broadcasts.insert_many(demo_broadcasts)
-    
-    return {
-        "message": "Demo data seeded successfully",
-        "counts": {
-            "alerts": len(demo_alerts),
-            "incidents": len(demo_incidents),
-            "escorts": len(demo_escorts),
-            "users": len(demo_users),
-            "broadcasts": len(demo_broadcasts)
-        }
-    }
+    raise HTTPException(410, "Demo seeding is not available through the API")
 
 # Include the router in the main app
 app.include_router(api_router)
@@ -434,7 +295,7 @@ app.include_router(api_router)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origins=[origin.strip() for origin in os.environ.get('CORS_ORIGINS', '').split(',') if origin.strip() and origin.strip() != '*'],
     allow_methods=["*"],
     allow_headers=["*"],
 )

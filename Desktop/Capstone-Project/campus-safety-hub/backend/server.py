@@ -58,9 +58,11 @@ app = FastAPI(title="Acadia Safe API")
 api_router = APIRouter(prefix="/api")
 
 # Security
-SECRET_KEY = os.environ.get('SECRET_KEY', 'acadia-safe-secret-key-2024')
+SECRET_KEY = os.environ.get("JWT_SECRET", "")
+if len(SECRET_KEY) < 32:
+    raise RuntimeError("JWT_SECRET must be configured with at least 32 characters")
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_DAYS = 30
+ACCESS_TOKEN_EXPIRE_DAYS = 1
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 security = HTTPBearer()
 
@@ -237,8 +239,8 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
         if user_id is None:
             raise HTTPException(status_code=401, detail="Invalid token")
         user = await db.users.find_one({"id": user_id})
-        if user is None:
-            raise HTTPException(status_code=401, detail="User not found")
+        if user is None or user.get("email_verified") is not True:
+            raise HTTPException(status_code=401, detail="Verified account required")
         return user
     except JWTError:
         raise HTTPException(status_code=401, detail="Invalid token")
@@ -251,48 +253,13 @@ def validate_acadia_email(email: str) -> bool:
 
 @api_router.post("/auth/signup")
 async def signup(user: UserCreate):
-    # Validate Acadia email
-    if not validate_acadia_email(user.email):
-        raise HTTPException(status_code=400, detail="Only @acadiau.ca emails are allowed")
-    
-    # Check if user exists
-    existing = await db.users.find_one({"email": user.email.lower()})
-    if existing:
-        raise HTTPException(status_code=400, detail="Email already registered")
-    
-    # Create user
-    user_id = str(uuid.uuid4())
-    user_doc = {
-        "id": user_id,
-        "full_name": user.full_name,
-        "email": user.email.lower(),
-        "phone": user.phone,
-        "password_hash": get_password_hash(user.password),
-        "profile_photo": None,
-        "emergency_contact_name": None,
-        "emergency_contact_phone": None,
-        "trusted_contacts": [],
-        "created_at": datetime.utcnow()
-    }
-    await db.users.insert_one(user_doc)
-    
-    # Create token
-    token = create_access_token({"sub": user_id})
-    
-    return {
-        "token": token,
-        "user": {
-            "id": user_id,
-            "full_name": user.full_name,
-            "email": user.email.lower(),
-            "phone": user.phone
-        }
-    }
+    # No proof-of-email control existed. Do not create an active identity from a typed address.
+    raise HTTPException(status_code=403, detail="Self-registration is unavailable until verified enrollment is configured")
 
 @api_router.post("/auth/login")
 async def login(credentials: UserLogin):
     user = await db.users.find_one({"email": credentials.email.lower()})
-    if not user or not verify_password(credentials.password, user["password_hash"]):
+    if not user or user.get("email_verified") is not True or not verify_password(credentials.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     
     token = create_access_token({"sub": user["id"]})
@@ -476,7 +443,7 @@ async def get_my_incidents(current_user: dict = Depends(get_current_user)):
 
 @api_router.get("/incidents/{incident_id}", response_model=Incident)
 async def get_incident(incident_id: str, current_user: dict = Depends(get_current_user)):
-    incident = await db.incidents.find_one({"id": incident_id})
+    incident = await db.incidents.find_one({"id": incident_id, "user_id": current_user["id"]})
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
     return Incident(**incident)
@@ -535,16 +502,7 @@ async def cancel_escort_request(request_id: str, current_user: dict = Depends(ge
 # Mock assign officer (for demo)
 @api_router.put("/escorts/{request_id}/assign")
 async def assign_officer(request_id: str):
-    await db.escort_requests.update_one(
-        {"id": request_id},
-        {"$set": {
-            "status": "assigned",
-            "officer_name": "Officer John",
-            "officer_photo": None,
-            "estimated_wait": 5
-        }}
-    )
-    return {"message": "Officer assigned"}
+    raise HTTPException(410, "Mock assignment is disabled")
 
 # ==================== FRIEND WALK ====================
 
@@ -678,62 +636,7 @@ async def get_campus_locations(location_type: Optional[str] = None):
 
 @api_router.post("/seed")
 async def seed_data():
-    """Seed initial data for the app"""
-    
-    # Seed campus alerts
-    alerts = [
-        {
-            "id": str(uuid.uuid4()),
-            "alert_type": "emergency",
-            "title": "Campus Lockdown Drill",
-            "message": "This is a scheduled campus lockdown drill. Please follow all standard lockdown procedures. This drill will last approximately 30 minutes.",
-            "created_at": datetime.utcnow() - timedelta(hours=2),
-            "is_read": False
-        },
-        {
-            "id": str(uuid.uuid4()),
-            "alert_type": "advisory",
-            "title": "Suspicious Activity Reported",
-            "message": "Suspicious activity has been reported near the Science building. Campus security is investigating. Please remain vigilant and report any unusual activity.",
-            "created_at": datetime.utcnow() - timedelta(days=1),
-            "is_read": False
-        },
-        {
-            "id": str(uuid.uuid4()),
-            "alert_type": "info",
-            "title": "Winter Weather Advisory",
-            "message": "Environment Canada has issued a winter storm warning. Classes may be affected. Check your email for updates on campus closures.",
-            "created_at": datetime.utcnow() - timedelta(days=2),
-            "is_read": False
-        }
-    ]
-    
-    # Clear existing alerts and add new ones
-    await db.campus_alerts.delete_many({})
-    await db.campus_alerts.insert_many(alerts)
-    
-    # Seed campus locations
-    locations = [
-        {"id": str(uuid.uuid4()), "name": "Acadia Security Office", "description": "Main campus security headquarters. Open 24/7.", "location_type": "security_office", "lat": 45.0875, "lng": -64.3665},
-        {"id": str(uuid.uuid4()), "name": "BAC Emergency Phone", "description": "Emergency phone outside Beveridge Arts Centre", "location_type": "emergency_phone", "lat": 45.0880, "lng": -64.3670},
-        {"id": str(uuid.uuid4()), "name": "Library Emergency Phone", "description": "Emergency phone at main library entrance", "location_type": "emergency_phone", "lat": 45.0870, "lng": -64.3660},
-        {"id": str(uuid.uuid4()), "name": "SUB Emergency Phone", "description": "Emergency phone at Student Union Building", "location_type": "emergency_phone", "lat": 45.0885, "lng": -64.3675},
-        {"id": str(uuid.uuid4()), "name": "Patterson Hall AED", "description": "AED located in main lobby of Patterson Hall", "location_type": "aed", "lat": 45.0865, "lng": -64.3655},
-        {"id": str(uuid.uuid4()), "name": "Library AED", "description": "AED located at library front desk", "location_type": "aed", "lat": 45.0871, "lng": -64.3661},
-        {"id": str(uuid.uuid4()), "name": "Athletic Centre AED", "description": "AED located at athletic centre entrance", "location_type": "aed", "lat": 45.0860, "lng": -64.3680},
-        {"id": str(uuid.uuid4()), "name": "Library", "description": "Vaughan Memorial Library - 24/7 access during exams", "location_type": "safe_building", "lat": 45.0870, "lng": -64.3660},
-        {"id": str(uuid.uuid4()), "name": "Student Union Building", "description": "SUB - Open until midnight daily", "location_type": "safe_building", "lat": 45.0885, "lng": -64.3675},
-        {"id": str(uuid.uuid4()), "name": "KC Irving Centre", "description": "Environmental Science Centre - Card access after hours", "location_type": "safe_building", "lat": 45.0878, "lng": -64.3668},
-        {"id": str(uuid.uuid4()), "name": "Main Parking Lot", "description": "Main campus parking - Well lit, security patrols", "location_type": "parking", "lat": 45.0882, "lng": -64.3658},
-        {"id": str(uuid.uuid4()), "name": "Residence Parking", "description": "Residence parking lot - Permit required", "location_type": "parking", "lat": 45.0868, "lng": -64.3672}
-    ]
-    
-    await db.campus_locations.delete_many({})
-    await db.campus_locations.insert_many(locations)
-    
-    return {"message": "Data seeded successfully", "alerts": len(alerts), "locations": len(locations)}
-
-# ==================== HEALTH CHECK ====================
+    raise HTTPException(410, "Demo seeding is disabled")
 
 @api_router.get("/")
 async def root():
@@ -749,7 +652,7 @@ app.include_router(api_router)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=["*"],
+    allow_origins=[origin.strip() for origin in os.environ.get("CORS_ORIGINS", "").split(",") if origin.strip() and origin.strip() != "*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
